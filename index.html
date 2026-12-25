@@ -399,7 +399,7 @@
         <span class="settings-label">Фаза цветения</span>
         <span class="settings-val" id="phaseVal">0.0s</span>
       </div>
-      <input type="range" id="phaseSlider" min="0" max="16" step="0.05" value="0" />
+      <input type="range" id="phaseSlider" min="0" max="32" step="0.05" value="0" />
     </div>
 
     <div class="toggle-row" id="toggleLeavesRow">
@@ -578,7 +578,8 @@
         lastInteractTime: 0
       };
 
-      const LOOP_DURATION = 16.0;
+      const LOOP_DURATION = 32.0;   // lily (0-16s), then rose (16-32s), then repeat
+      const FLOWER_SPAN = 16.0;
 
       /* =========================================================================
          3. DOM REFERENCES & TOAST
@@ -668,14 +669,14 @@
         glowCanvas.height = Math.max(160, Math.floor(H * 0.5));
 
         // Responsive crisp grid ~82-104 cols wide
-        const targetCols = W < 520 ? 80 : (W < 900 ? 90 : 102);
+        const targetCols = W < 520 ? 104 : (W < 900 ? 120 : 136);
         cellW = (W * 0.96) / targetCols;
         cellH = cellW * 1.24;
         fontSize = Math.max(6.8, Math.min(13.5, cellW * 1.38));
 
-        cols = Math.min(116, Math.max(70, Math.floor((W * 0.98) / cellW)));
+        cols = Math.min(150, Math.max(70, Math.floor((W * 0.98) / cellW)));
         const maxGridH = H * 0.94;
-        rows = Math.min(92, Math.max(44, Math.floor(maxGridH / cellH)));
+        rows = Math.min(120, Math.max(44, Math.floor(maxGridH / cellH)));
 
         const total = cols * rows;
         zbuf        = new Float32Array(total);
@@ -1016,6 +1017,213 @@
       }
 
       /* =========================================================================
+         8B. ROSE SPRAY (cupped spiral petals, branched stems, lance leaves)
+         ========================================================================= */
+      const cross3 = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+      const norm3 = (a) => {
+        const l = Math.hypot(a[0], a[1], a[2]) || 1;
+        return [a[0] / l, a[1] / l, a[2] / l];
+      };
+      const bezier3 = (p0, p1, p2, u) => {
+        const a = (1 - u) * (1 - u), b = 2 * (1 - u) * u, c = u * u;
+        return [
+          a * p0[0] + b * p1[0] + c * p2[0],
+          a * p0[1] + b * p1[1] + c * p2[1],
+          a * p0[2] + b * p1[2] + c * p2[2]
+        ];
+      };
+
+      // One rose head: five rings of cupped petals (outer rings open first) plus a
+      // tight centre bud. (ox, oy, oz) is the head base; bloom 0 = closed bud, 1 = open.
+      function drawRoseHead(ox, oy, oz, scale, bloom, pBase, seed, plen, res = 1) {
+        const ringCount = [4, 5, 5, 6, 7];
+        const uSteps = Math.round(30 * res), vSteps = Math.round(16 * res);
+        let pid = pBase;
+
+        for (let k = 0; k < ringCount.length; k++) {
+          const delay = 0.1 * (ringCount.length - 1 - k) * 0.8;
+          const o = easeOutCubic(clamp01((bloom - delay) / (1 - delay)));
+          const n = ringCount[k];
+          const L = scale * (0.34 + 0.08 * k);
+          const W = scale * (0.28 + 0.05 * k);
+          const rBase = scale * (0.02 + 0.05 * k);
+          const hBase = scale * (0.02 + 0.07 * k);
+          const tilt0 = mix(0.28 - 0.03 * k, 0.72 + 0.12 * k, o);
+          const curl = mix(0.1, 0.55, o);
+          const cup = scale * mix(0.05, 0.16, o);
+
+          for (let i = 0; i < n; i++, pid++) {
+            const phi = (i / n) * Math.PI * 2 + k * 0.7 +
+                        Math.sin((i + 1) * 12.9898 + k * 7.23 + seed) * 0.16;
+            const cp = Math.cos(phi), sp = Math.sin(phi);
+
+            // Petal surface: u runs base -> tip, v runs across the petal
+            const petalAt = (u, v) => {
+              const theta = tilt0 + curl * u * u;
+              const along = L * u;
+              const radial = rBase + along * Math.sin(theta) - cup * v * v * Math.sin(Math.PI * u);
+              const height = hBase + along * Math.cos(theta);
+              const w = v * W * Math.pow(Math.sin(Math.PI * Math.pow(u, 0.75)), 0.85) * (1 - 0.18 * u);
+              return [ox + radial * cp - w * sp, oy + height, oz + radial * sp + w * cp];
+            };
+
+            for (let iu = 0; iu <= uSteps; iu++) {
+              const u = iu / uSteps;
+              for (let iv = 0; iv <= vSteps; iv++) {
+                const v = -1 + (iv / vSteps) * 2;
+                const p = petalAt(u, v);
+                const du = iu < uSteps ? 0.02 : -0.02;          // sample backwards at the tip so u never leaves [0, 1]
+                const pu = petalAt(u + du, v);
+                const pv = petalAt(u, v + 0.02);
+                const nrm = norm3(cross3(
+                  [pu[0] - p[0], pu[1] - p[1], pu[2] - p[2]],
+                  [pv[0] - p[0], pv[1] - p[1], pv[2] - p[2]]
+                ));
+
+                let baseLum = (0.3 + 0.58 * smoothstep(0.08, 0.95, u)) * (0.82 + 0.18 * o);
+                if (u < 0.2) baseLum *= mix(0.42, 1, u / 0.2);
+                baseLum *= 1 + 0.1 * Math.sin(v * 16 + k * 1.7 + i * 2.3); // fine veins along each petal
+                baseLum *= 0.72 + 0.07 * k;                               // inner rings sit deeper in shadow
+                if (Math.abs(v) < 0.1) baseLum = Math.min(1, baseLum + 0.15); // bright crease down the middle          // deep shade at the base
+                if (Math.abs(v) > 0.9) baseLum = Math.min(1, baseLum + 0.12); // rolled edge catches light
+                const edgeD = Math.max(Math.abs(v), smoothstep(0.9, 1.0, u));
+                const chIdx = (iu + iv * 2 + pid * 3) % plen;
+                writePoint(p[0], p[1], p[2], nrm[0], nrm[1], nrm[2], pid, 10, baseLum, edgeD, chIdx);
+              }
+            }
+          }
+        }
+
+        // Tight centre bud: a squashed ellipsoid sitting inside the cup
+        const hBud = oy + scale * 0.5;    // centre sits at the top of the cup
+        const rb = scale * 0.15;
+        for (let a = 0; a <= 12; a++) {
+          const ph = (a / 12) * Math.PI * 2;
+          for (let b = 0; b <= 8; b++) {
+            const psi = -Math.PI / 2 + (b / 8) * Math.PI;
+            const cs = Math.cos(psi), ss = Math.sin(psi);
+            writePoint(
+              ox + rb * cs * Math.cos(ph), hBud + rb * 1.2 * ss, oz + rb * cs * Math.sin(ph),
+              cs * Math.cos(ph), ss, cs * Math.sin(ph),
+              pBase + 30, ss > -0.2 ? 11 : 10, ss > -0.2 ? 0.92 : 0.5 + 0.4 * (ss + 1) / 2, 0.6, (a + b * 2) % plen
+            );
+          }
+        }
+      }
+
+      // Yellow stamens: thin filaments ending in glowing yellow tips around each centre
+      function drawRoseStamens(ox, oy, oz, scale, pBase, plen) {
+        for (let s = 0; s < 14; s++) {
+          const ph = (s / 14) * Math.PI * 2 + pBase * 0.37;
+          const cs = Math.cos(ph), sn = Math.sin(ph);
+          const reach = scale * 0.17;
+          for (let q = 0; q <= 4; q++) {
+            const f = q / 4;
+            writePoint(ox + cs * reach * f, oy + scale * (0.5 + 0.2 * f), oz + sn * reach * f,
+              cs, 0.3, sn, pBase + 31, 10, 0.5, 0.5, q % plen);
+          }
+          // glowing yellow tip
+          const tipY = oy + scale * 0.72, tipX = ox + cs * reach, tipZ = oz + sn * reach;
+          for (let a = 0; a < 8; a++) {
+            const ta = (a / 8) * Math.PI * 2;
+            const r = scale * 0.035;
+            writePoint(tipX + Math.cos(ta) * r, tipY, tipZ + Math.sin(ta) * r,
+              Math.cos(ta), 0.6, Math.sin(ta), pBase + 32, 11, 0.95, 0.5, a % plen);
+          }
+        }
+      }
+
+      // Rose stem as a thin tube of 6 surface points per sample
+      function drawRoseTube(pathAt, samples, rad, pId, plen) {
+        for (let s = 0; s <= samples; s++) {
+          const u = s / samples;
+          const p = pathAt(u);
+          const a = pathAt(Math.max(0, u - 0.02)), b = pathAt(Math.min(1, u + 0.02));
+          const tan = norm3([b[0] - a[0], b[1] - a[1], b[2] - a[2]]);
+          const n1 = norm3(Math.abs(tan[1]) < 0.9 ? cross3(tan, [0, 1, 0]) : cross3(tan, [1, 0, 0]));
+          const n2 = cross3(tan, n1);
+          for (let k = 0; k < 8; k++) {
+            const ang = (k / 8) * Math.PI * 2;
+            const c = Math.cos(ang), sn = Math.sin(ang);
+            const dx = n1[0] * c + n2[0] * sn, dy = n1[1] * c + n2[1] * sn, dz = n1[2] * c + n2[2] * sn;
+            writePoint(p[0] + dx * rad, p[1] + dy * rad, p[2] + dz * rad, dx, dy, dz, pId, 12, 0.5, 0.4, (s + k) % plen);
+          }
+        }
+      }
+
+      // Lance-shaped leaf with a faint serrated ripple, attached at (ox, oy, oz)
+      function drawRoseLeaf(ox, oy, oz, ang, tilt, len, pId, plen) {
+        const ca = Math.cos(ang), sa = Math.sin(ang);
+        for (let iu = 0; iu <= 28; iu++) {
+          const u = iu / 28;
+          const lWidth = 0.15 * Math.sin(Math.PI * Math.pow(u, 0.72)) * (0.92 + 0.08 * Math.sin(u * 46));
+          const arch = tilt + u * 0.62;
+          const r = Math.sin(arch) * u * len;
+          const y = Math.cos(arch) * u * len * 0.45 - u * u * 0.22;
+          for (let iv = -5; iv <= 5; iv++) {
+            const v = iv / 5;
+            const w = v * lWidth;
+            const mid = Math.abs(v) < 0.16;
+            writePoint(
+              ox + r * ca - w * sa, oy + y + Math.abs(v) * 0.025, oz + r * sa + w * ca,
+              ca * 0.3, 0.88, sa * 0.3,
+              pId, mid ? 13 : 12, mid ? 0.78 : 0.36 + 0.34 * u, Math.abs(v), (iu + iv + 8) % plen
+            );
+          }
+        }
+      }
+
+      // The rose spray: one main rose on a stalk, two side branches with smaller roses.
+      function renderRoseScene(t, bloom) {
+        zbuf.fill(Infinity);
+        partId.fill(0);
+        lumBuf.fill(0);
+        edgeDistBuf.fill(0);
+        tintType.fill(0);
+        charCodeBuf.fill(0);
+
+        const plen = getPhrase().length;
+        const breathe = Math.sin(t * 1.35) * 0.018 * bloom;
+        const autoYaw = t < 2.5 ? t * 0.24 : (t < 9.0 ? 0.6 + (t - 2.5) * 0.34 : 2.81 + (t - 9.0) * 0.52);
+        const autoPitch = 0.42 + Math.sin(t * 0.48) * 0.11;
+        const yaw = autoYaw + state.userYaw;
+        const pitch = Math.max(-0.55, Math.min(1.18, autoPitch + state.userPitch));
+        camCY = Math.cos(yaw); camSY = Math.sin(yaw);
+        camCX = Math.cos(pitch); camSX = Math.sin(pitch);
+
+        const availH = rows * 0.92;
+        projScale = Math.min(cols * cellW, availH * cellH) * 0.33 * (1 + breathe);
+        centerX = (cols - 1) * 0.5;
+        centerY = rows * 0.47;
+
+        const mainStem = (u) => [Math.sin(u * 1.6) * 0.05, -1.35 + 1.77 * u, Math.cos(u * 1.3) * 0.04];
+        const brA = { p0: mainStem(0.6), p1: [-0.3, -0.12, 0.04], p2: [-0.74, 0.14, 0.18] };
+        const brB = { p0: mainStem(0.8), p1: [0.3, 0.0, -0.06], p2: [0.74, -0.12, -0.14] };
+        const branchA = (u) => bezier3(brA.p0, brA.p1, brA.p2, u);
+        const branchB = (u) => bezier3(brB.p0, brB.p1, brB.p2, u);
+
+        if (state.showLeaves) {
+          drawRoseTube(mainStem, 64, 0.045, 25, plen);
+          drawRoseTube(branchA, 36, 0.03, 26, plen);
+          drawRoseTube(branchB, 30, 0.026, 27, plen);
+
+          const l1 = mainStem(0.2), l2 = mainStem(0.4), l3 = branchA(0.55), l4 = branchB(0.5);
+          drawRoseLeaf(l1[0], l1[1], l1[2], 0.5, 1.0, 0.78, 160, plen);
+          drawRoseLeaf(l2[0], l2[1], l2[2], 2.7, 1.05, 0.7, 161, plen);
+          drawRoseLeaf(l3[0], l3[1], l3[2], 4.1, 1.1, 0.5, 162, plen);
+          drawRoseLeaf(l4[0], l4[1], l4[2], 1.2, 1.1, 0.42, 163, plen);
+        }
+
+        // Main rose opens fully; the side roses lag behind it
+        drawRoseHead(0, 0.42, 0, 1.34, Math.min(bloom, 0.85), 40, 1.0, plen);
+        drawRoseHead(brA.p2[0], brA.p2[1], brA.p2[2], 0.7, bloom * 0.85, 80, 2.0, plen, 0.6);
+        drawRoseHead(brB.p2[0], brB.p2[1], brB.p2[2], 0.5, bloom * 0.7, 120, 3.0, plen, 0.6);
+        drawRoseStamens(0, 0.42, 0, 1.34, 40, plen);
+        drawRoseStamens(brA.p2[0], brA.p2[1], brA.p2[2], 0.7, 80, plen);
+        drawRoseStamens(brB.p2[0], brB.p2[1], brB.p2[2], 0.5, 120, plen);
+      }
+
+      /* =========================================================================
          9. PASS 2: MANDATORY SCREEN-SPACE BORDER & CONTACT-SHADOW SEPARATION
          ========================================================================= */
       function runBorderSeparationPass() {
@@ -1070,7 +1278,7 @@
             if (isRim && tint !== 5 && tint !== 7) {
               // Foreground occlusion rim: razor-sharp bright border highlight
               lum = Math.max(lum, rimBoost);
-              tint = 3; // rim/border
+              tint = tint >= 10 ? tint : 3; // rose petals and centres keep their colour and brighten at the edges
             } else if (inShadow && tint !== 5) {
               // Deep contact-shadow crease directly behind overlapping edge
               lum *= shadowMult;
@@ -1093,6 +1301,13 @@
         if (tint === 5) return rgbMix(theme.antherLo, theme.antherHi, clamp01(lum));
         if (tint === 6) return rgbMix(theme.leafDark, lum > 0.72 ? theme.leafRim : theme.leafMid, clamp01(lum * 1.25));
         if (tint === 7) return rgbMix(theme.throatHi, theme.pistil, clamp01(lum));
+        if (tint === 10) { // rose petals: crimson base -> deep red -> light red tips
+          const g = clamp01(lum);
+          return g < 0.5 ? rgbMix([40, 0, 12], [176, 16, 34], g / 0.5) : rgbMix([176, 16, 34], [240, 96, 104], (g - 0.5) / 0.5);
+        }
+        if (tint === 11) return rgbMix([255, 196, 60], [255, 250, 200], clamp01(lum)); // rose centre: yellow light
+        if (tint === 12) return rgbMix([10, 42, 28], [78, 178, 124], clamp01(lum));   // rose stems and leaves: green
+        if (tint === 13) return rgbMix([120, 210, 160], [214, 255, 230], clamp01(lum)); // rose leaf midrib
         if (tint === 8) return rgbMix(theme.bodyHigh, theme.speckle, 0.82);
 
         // Petal body gradient (dark indigo shadow -> cool pearl -> moonlit cyan)
@@ -1139,6 +1354,7 @@
             let ch;
             if (tint === 5) ch = (gx + gy) % 2 === 0 ? '●' : '▓';
             else if (tint === 8) ch = '·';
+            else if (tint === 11) ch = '●';
             else if (tint === 7 && lum > 0.85) ch = '•';
             else ch = phrase[charCodeBuf[idx]] || '·';
 
@@ -1293,12 +1509,14 @@
           state.userPitch *= Math.pow(0.92, dt * 60);
         }
 
-        const t = state.simTime;
+        const cycle = Math.floor(state.simTime / FLOWER_SPAN) % 2; // 0 = lily, 1 = rose
+        const t = state.simTime % FLOWER_SPAN;
         const bloom = t < 2.5 ? 0.04 : (t < 9.0 ? easeInOutCubic((t - 2.5) / 6.5) : 1.0);
 
         if (t < 13.5) {
           dissolveCaptured = false;
-          renderScenePass1(t, bloom);
+          if (cycle === 0) renderScenePass1(t, bloom);
+          else renderRoseScene(t, bloom);
           runBorderSeparationPass();
           drawCrispAndSelectiveGlow(dt, t);
         } else {
